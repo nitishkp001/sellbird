@@ -37,7 +37,7 @@ function partnerBrandForm(b) {
 async function createPartner(){
   const payload={};['company','website','city','region'].forEach(k=>payload[k]=document.getElementById('partner-new-'+k).value);
   const result=await partnerApi('/api/partnerships/create',{method:'POST',body:JSON.stringify(payload)});
-  if(result?.id){showToast('Account ready. Complete its research and contact details.');openPartner(result.id);}else showToast(failMsg(result,'Could not create account.'));
+  if(result?.id){showToast('Account ready. Complete its research and contact details.');openPartner(result.id);}else showToast(failMsg(result,'Could not create account.'),'error');
 }
 
 async function savePartnerBrand() {
@@ -49,12 +49,12 @@ async function savePartnerBrand() {
     b.logo_data_uri=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file);});
   }
   const result=await partnerApi('/api/partnerships/brand',{method:'POST',body:JSON.stringify(b)});
-  if(result?.success){partnerData.brand=b;showToast('Brand saved. Generate a new brief when its content changes.');}else showToast(failMsg(result,'Could not save brand.'));
+  if(result?.success){partnerData.brand=b;showToast('Brand saved. Generate a new brief when its content changes.');}else showToast(failMsg(result,'Could not save brand.'),'error');
 }
 
 async function savePartnerPilot(){
   const result=await partnerApi('/api/partnerships/pilot',{method:'POST',body:JSON.stringify({start_date:document.getElementById('partner-start').value,end_date:document.getElementById('partner-end').value,status:document.getElementById('partner-pilot-status').value})});
-  if(result?.status){showToast('Pilot saved. This does not approve emails or send invitations.');loadPartnerships(true);}else showToast(failMsg(result,'Could not save pilot.'));
+  if(result?.status){showToast('Pilot saved. This does not approve emails or send invitations.');loadPartnerships(true);}else showToast(failMsg(result,'Could not save pilot.'),'error');
 }
 
 function renderPartnerRows(){
@@ -83,14 +83,14 @@ async function previewPartnerImport(input){
     const text=await file.text();partnerImport=file.name.endsWith('.json')?JSON.parse(text):{csv:text};
     if(Array.isArray(partnerImport))partnerImport={records:partnerImport};
     const result=await partnerApi('/api/partnerships/import/preview',{method:'POST',body:JSON.stringify(partnerImport)});
-    if(!result?.rows){showToast(failMsg(result,'Could not preview import.'));return;}
+    if(!result?.rows){showToast(failMsg(result,'Could not preview import.'),'error');return;}
     document.getElementById('partner-import-preview').innerHTML='<p>'+result.total+' records.</p><ul>'+result.rows.map(r=>'<li>'+escHtml(r.company)+': '+escHtml(r.action)+'</li>').join('')+'</ul><button class="btn btn-primary" onclick="applyPartnerImport(this)">Import these records</button>';
   }catch{showToast('Could not read the import file.');}
 }
 async function applyPartnerImport(button){
   button.disabled=true;
   const result=await partnerApi('/api/partnerships/import',{method:'POST',body:JSON.stringify({...partnerImport,confirm:true})});
-  if(result?.created!==undefined){showToast(result.created+' added; '+result.preserved+' existing accounts preserved.');partnerImport=null;loadPartnerships(true);}else{button.disabled=false;showToast(failMsg(result,'Import failed.'));}
+  if(result?.created!==undefined){showToast(result.created+' added; '+result.preserved+' existing accounts preserved.');partnerImport=null;loadPartnerships(true);}else{button.disabled=false;showToast(failMsg(result,'Import failed.'),'error');}
 }
 
 function partnerField(key,label,value,wide=false,textarea=false){
@@ -119,30 +119,30 @@ async function openPartner(id,scrollTo){
 async function savePartner(refresh=true){
   const changes={};document.querySelectorAll('[data-partner-field]').forEach(el=>changes[el.dataset.partnerField]=el.value);
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id,{method:'POST',body:JSON.stringify(changes)});
-  if(!result?.id){showToast(failMsg(result,'Could not save account.'));return false;}
+  if(!result?.id){showToast(failMsg(result,'Could not save account.'),'error');return false;}
   partnerAccount=result;if(refresh){showToast('Account saved.');await openPartner(result.id);}return true;
 }
 async function recordPartnerEvent(kind){
   if(!await savePartner(false))return;
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/events',{method:'POST',body:JSON.stringify({kind,idempotency_key:crypto.randomUUID(),detail:'Recorded by the operator in the dashboard.'})});
-  if(result?.id){showToast('Activity recorded.');openPartner(result.id);}else showToast(failMsg(result,'Could not record activity.'));
+  if(result?.id){showToast('Activity recorded.');openPartner(result.id);}else showToast(failMsg(result,'Could not record activity.'),'error');
 }
 async function generatePartnerBrief(button){
   button.disabled=true;button.textContent='Generating…';
   if(!await savePartner(false)){button.disabled=false;button.textContent='Generate brief';return;}
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/brief',{method:'POST',body:'{}'});
-  if(result?.asset_id){showToast(result.files?.folder?'Brief generated and saved to '+result.files.folder+'. Preview it before approval.':(result.files_error||'Brief generated. Preview it before approval.'));openPartner(partnerAccount.id);}else{showToast(failMsg(result,'PDF generation failed.'));button.disabled=false;button.textContent='Generate brief';}
+  if(result?.asset_id){showToast(result.files?.folder?'Brief generated and saved to '+result.files.folder+'. Preview it before approval.':(result.files_error||'Brief generated. Preview it before approval.'));openPartner(partnerAccount.id);}else{showToast(failMsg(result,'PDF generation failed.'),'error');button.disabled=false;button.textContent='Generate brief';}
 }
 async function approvePartnerAsset(id){
   if(!await savePartner(false))return;
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/assets/'+id+'/approve',{method:'POST',body:'{}'});
-  if(result?.success){showToast('PDF version reviewed.');openPartner(partnerAccount.id);}else showToast(failMsg(result,'Could not approve brief.'));
+  if(result?.success){showToast('PDF version reviewed.');openPartner(partnerAccount.id);}else showToast(failMsg(result,'Could not approve brief.'),'error');
 }
 async function queuePartnerEmail(button){
   const asset=document.getElementById('partner-attachment').value;button.disabled=true;
   if(!await savePartner(false)){button.disabled=false;return;}
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/queue-email',{method:'POST',body:JSON.stringify({asset_id:asset})});
-  if(result?.outbox_id){showToast('Queued for review in Outbox.');openPartner(partnerAccount.id);}else{button.disabled=false;showToast(failMsg(result,'Could not queue email.'));}
+  if(result?.outbox_id){showToast('Queued for review in Outbox.');openPartner(partnerAccount.id);}else{button.disabled=false;showToast(failMsg(result,'Could not queue email.'),'error');}
 }
 // The component and first engagement the bulk step drafted: an offer nobody has read yet.
 function partnerProposalNote(r){
@@ -158,7 +158,7 @@ function partnerObservationNote(r){
 async function confirmPartnerObservation(button){
   button.disabled=true;if(!await savePartner(false)){button.disabled=false;return;}
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/observation-checked',{method:'POST',body:'{}'});
-  if(result?.id){showToast('Observation marked as checked.');openPartner(result.id);}else{button.disabled=false;showToast(failMsg(result,'Could not save.'));}
+  if(result?.id){showToast('Observation marked as checked.');openPartner(result.id);}else{button.disabled=false;showToast(failMsg(result,'Could not save.'),'error');}
 }
 // The reviewing model's verdict on the current draft (cleared when the text is edited).
 function partnerReview(r){
@@ -172,17 +172,17 @@ function partnerReview(r){
 async function generatePartnerEmail(button){
   button.disabled=true;if(!await savePartner(false)){button.disabled=false;return;}
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/draft',{method:'POST',body:'{}'});
-  if(result?.id){showToast('Draft prepared for your review.');openPartner(result.id);}else{button.disabled=false;showToast(failMsg(result,'Writer unavailable. You can edit the email manually.'));}
+  if(result?.id){showToast('Draft prepared for your review.');openPartner(result.id);}else{button.disabled=false;showToast(failMsg(result,'Writer unavailable. You can edit the email manually.'),'error');}
 }
 async function generatePartnerVideo(){
   if(!await savePartner(false))return;
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/video-script',{method:'POST',body:'{}'});
-  if(result?.id)openPartner(result.id);else showToast(failMsg(result,'Could not prepare script.'));
+  if(result?.id)openPartner(result.id);else showToast(failMsg(result,'Could not prepare script.'),'error');
 }
 async function verifyPartnerEmail(button){
   button.disabled=true;if(!await savePartner(false)){button.disabled=false;return;}
   const result=await partnerApi('/api/partnerships/'+partnerAccount.id+'/verify-email',{method:'POST',body:'{}'});
-  if(result?.id){showToast('Verification result: '+(result.email_verification||'not verified'));openPartner(result.id);}else{button.disabled=false;showToast(failMsg(result,'Could not check the address.'));}
+  if(result?.id){showToast('Verification result: '+(result.email_verification||'not verified'));openPartner(result.id);}else{button.disabled=false;showToast(failMsg(result,'Could not check the address.'),'error');}
 }
 async function partnerAsset(aid,id,format){
   let popup=format==='html'?window.open('about:blank','_blank'):null;
@@ -216,7 +216,7 @@ async function promoteCompany(companyId) {
   if (!confirm('Move this company to Partnerships?\n\nCold emails already drafted for it are cancelled and no more are written. You write to them one to one from the Partnerships tab.')) return;
   const result = await partnerApi('/api/partnerships/promote', {method: 'POST', body: JSON.stringify({company_id: companyId})});
   if (result?.id) { showToast('Moved to Partnerships. Add your research before queuing an email.'); openPartnerTab(result.id); }
-  else showToast(failMsg(result, 'Could not move this company.'));
+  else showToast(failMsg(result, 'Could not move this company.'),'error');
 }
 
 

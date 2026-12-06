@@ -531,7 +531,7 @@ async function downloadCsv(path, filename, btn) {
 
 function showToast(msg, type) {
   const t = document.createElement('div');
-  t.className = 'toast ' + type;
+  t.className = 'toast ' + (type || 'info');
   t.textContent = msg;
   document.body.appendChild(t);
   setTimeout(() => t.remove(), 2600);
