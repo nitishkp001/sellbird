@@ -144,5 +144,6 @@ async def test_a_run_with_no_successful_search_is_recorded_as_not_ok(tmp_path):
 def test_the_shell_has_the_quick_runs_page(client):
     shell = client.get("/").text
     assert 'id="quickruns"' in shell and "quickruns-content" in shell
-    assert "/static/quickruns.js" in shell and "showTab('quickruns'" in shell
+    assert "/static/quickruns.js" in shell
+    assert "quickruns:" in client.get("/static/app.js").text   # reachable from the Outbound tabs
     assert client.get("/static/quickruns.js").status_code == 200
