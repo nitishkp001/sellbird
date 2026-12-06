@@ -127,6 +127,11 @@ function partnerSnapshot(){
 function syncPartnerDirty(){
   const dirty=partnerSnapshot()!==partnerBaseline;
   document.querySelectorAll('#partnerships-content button[onclick^="savePartner("],#partnerships-content button[onclick^="generatePartnerEmail("],#partnerships-content button[onclick^="queuePartnerEmail("]').forEach(b=>{
+    if((b.getAttribute('onclick')||'').startsWith('queuePartnerEmail(')){
+      // Queueing a saved draft is the point of the form: allow it whenever a body exists.
+      const body=document.querySelector('[data-partner-field="email_body"]');
+      b.disabled=!(body&&body.value.trim());b.title='';return;
+    }
     b.disabled=!dirty;b.title=dirty?'':'Nothing has changed since the last save';
   });
 }
