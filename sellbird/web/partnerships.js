@@ -113,8 +113,26 @@ async function openPartner(id,scrollTo){
     '<div class="partner-panel" id="partner-email-panel"><h3>Personal email</h3><div class="partner-form">'+f('email_subject','Subject',true)+f('email_body','Body',true,true)+'</div>'+partnerReview(r)+'<div class="partner-toolbar"><button class="btn btn-secondary" onclick="generatePartnerEmail(this)">Save and draft with Harvey + Humanizer + review</button><select class="form-input" id="partner-attachment"><option value="">Email only</option>'+a.assets.filter(x=>x.approved).map(x=>'<option value="'+escHtml(x.id)+'">Attach reviewed PDF v'+x.version+'</option>').join('')+'</select><button class="btn btn-primary" onclick="queuePartnerEmail(this)">Save and queue in Outbox</button></div><p class="muted">Queued emails wait for your Outbox approval and direct-email verification. No email is sent by these buttons.</p></div>'+
     '<div class="partner-panel"><h3>Optional personalized video</h3><button class="btn btn-secondary" onclick="generatePartnerVideo()">Save and prepare recording script</button><div class="partner-form">'+f('video_script','60–90 second recording plan',true,true)+'</div>'+(loom?'<a href="'+loom+'" target="_blank" rel="noopener">Open saved recording ↗</a>':'<p class="muted">Record the walkthrough, then save its actual link above.</p>')+'</div>'+
     '<div class="partner-panel"><h3>Conversation and next steps</h3><div class="partner-toolbar">'+[['human_reply','Record reply'],['positive_reply','Positive partnership reply'],['call_booked','Call booked'],['brief_received','Brief received'],['do_not_contact','Do not contact']].map(([k,l])=>'<button class="btn btn-secondary" onclick="recordPartnerEvent('+jsq(k)+')">'+l+'</button>').join('')+'</div><h4>Email history</h4>'+a.emails.map(e=>'<p>'+escHtml(e.status)+' · '+escHtml(e.subject)+' · '+escHtml(e.sent_at||'not sent')+(e.asset_id?' · PDF attached':'')+(e.error?' · '+escHtml(e.error):'')+'</p>').join('')+'<h4>Recorded activity</h4>'+a.events.map(e=>'<p>'+escHtml(e.occurred_at)+' · '+escHtml(e.kind)+'<br><small>'+escHtml(e.detail)+'</small></p>').join('')+'</div>';
+  partnerBaseline=partnerSnapshot();syncPartnerDirty();
   if(scrollTo){const t=document.getElementById(scrollTo);if(t)t.scrollIntoView({behavior:'smooth',block:'start'});}
 }
+
+// The save buttons stay greyed out until something on the account has changed since it was last saved.
+let partnerBaseline='';
+function partnerSnapshot(){
+  const v={};document.querySelectorAll('[data-partner-field]').forEach(el=>v[el.dataset.partnerField]=el.value);
+  const att=document.getElementById('partner-attachment');if(att)v['#attachment']=att.value;
+  return JSON.stringify(v);
+}
+function syncPartnerDirty(){
+  const dirty=partnerSnapshot()!==partnerBaseline;
+  document.querySelectorAll('#partnerships-content button[onclick^="savePartner("],#partnerships-content button[onclick^="generatePartnerEmail("],#partnerships-content button[onclick^="queuePartnerEmail("]').forEach(b=>{
+    b.disabled=!dirty;b.title=dirty?'':'Nothing has changed since the last save';
+  });
+}
+['input','change'].forEach(ev=>document.addEventListener(ev,e=>{
+  if(e.target.closest&&e.target.closest('#partnerships-content')&&partnerAccount)syncPartnerDirty();
+}));
 
 async function savePartner(refresh=true){
   const changes={};document.querySelectorAll('[data-partner-field]').forEach(el=>changes[el.dataset.partnerField]=el.value);
