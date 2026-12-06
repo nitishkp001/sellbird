@@ -2,7 +2,7 @@
 
 Connects to the operator's local Antigravity installation using `agy -p` (print mode).
 No API keys required; runs against the operator's authenticated Antigravity session
-and supports Gemini models (such as gemini-3.8-flash-high).
+and supports Gemini models (such as gemini-4-hydrogen-medium).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 
 logger = logging.getLogger("harvey.antigravity_runtime")
 
-DEFAULT_MODEL = "gemini-3.8-flash-high"
+DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 
 
 class AntigravityRuntimeError(Exception):
