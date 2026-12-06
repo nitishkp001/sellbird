@@ -176,11 +176,15 @@ def pre_send_check(
     kind: str = "sequence",
     postal_address: str = "",
     do_not_contact=(),
+    footer: str = "",
 ) -> GateResult:
     """Run every deterministic check. Returns ok=False with reasons on any hit.
 
     postal_address: when set, a cold (sequence) email must carry it (CAN-SPAM).
     do_not_contact: addresses and domains that must never be emailed at all.
+    footer: the lines Sellbird adds under a cold email (booking link, website,
+    address, opt-out). Its links are Sellbird's own, so they don't use up the
+    email's link budget; everything above it is counted as before.
     """
     reasons: list[str] = []
     subject = (subject or "").strip()
@@ -229,7 +233,9 @@ def pre_send_check(
         reasons.append(f"banned phrases: {hits[:3]}")
 
     # Link budget: cold email with links goes to spam
-    links = URL_RE.findall(body)
+    footer = (footer or "").strip()
+    written = body[: -len(footer)] if footer and body.endswith(footer) else body
+    links = URL_RE.findall(written)
     if len(links) > MAX_LINKS:
         reasons.append(f"too many links ({len(links)} > {MAX_LINKS})")
 
@@ -361,8 +367,8 @@ def _booking_prefix(config) -> str:
 
 
 def allowed_link_domains(config) -> set[str]:
-    """Your own domains: the sending address's and any listed in
-    channels.email.link_domains. (The booking link allows its own page,
+    """Your own domains: the sending address's, channels.email.footer_website's
+    and any listed in channels.email.link_domains. (The booking link allows its own page,
     not its whole host: cal.com is everyone's.)"""
     persona = getattr(config, "persona", None)
     email_cfg = getattr(getattr(config, "channels", None), "email", None)
@@ -372,6 +378,8 @@ def allowed_link_domains(config) -> set[str]:
         out.add(_host(address.rsplit("@", 1)[1]))
     for entry in getattr(email_cfg, "link_domains", None) or []:
         out.update(find_link_domains(str(entry)) or [_host(str(entry))])
+    # The website line Sellbird itself adds under every cold email.
+    out.update(find_link_domains(str(getattr(email_cfg, "footer_website", "") or "")))
     return {d for d in out if d}
 
 

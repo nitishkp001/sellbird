@@ -39,6 +39,9 @@ class PersonaConfig(BaseModel):
     email: str
     linkedin: str
     tone: str
+    # The name recipients see in the From line, e.g. "Nitish | Acme". Empty uses
+    # `name`. Only the From header uses it: the writer still knows the author as `name`.
+    sender_name: str = ""
 
 
 class OfferConfig(BaseModel):
@@ -316,6 +319,10 @@ class EmailChannelConfig(BaseModel):
     # above the postal address (added at send time, like the opt-out line). Needs a
     # booking_url; the pre-send check already allows that link.
     booking_link_in_footer: bool = False
+    # Your website (https://...), on its own line under every cold email, above the
+    # postal address. Added at send time, like the opt-out line; its domain counts as
+    # one of yours for the pre-send link check. Empty: no website line.
+    footer_website: str = ""
     # New domain? Ramp cold email up slowly (see WarmupConfig). Native
     # providers only: Instantly has its own warmup and per-account limits.
     warmup: WarmupConfig = WarmupConfig()
@@ -335,6 +342,14 @@ class EmailChannelConfig(BaseModel):
     @classmethod
     def _blank_signature(cls, v):
         return SignatureConfig() if v is None else v
+
+    @field_validator("footer_website", mode="before")
+    @classmethod
+    def _footer_website(cls, v):
+        v = "" if v is None else str(v).strip()
+        if v and not re.match(r"https://[^\s\"<>]+$", v):
+            raise ValueError(f"channels.email.footer_website '{v}' must be a web address starting https://")
+        return v
 
     @field_validator("max_daily_sends")
     @classmethod
@@ -643,10 +658,14 @@ def compliance_of(config) -> ComplianceConfig:
 
 
 def compliance_footer_lines(config) -> list[str]:
-    """The lines added under every cold email: the booking link (when switched on), the address, then the opt-out line."""
+    """The lines added under every cold email: the booking link (when switched on),
+    the website (when set), the address, then the opt-out line."""
     compliance = compliance_of(config)
     lines = [compliance.postal_address.strip(), compliance.opt_out_line.strip()]
     email = getattr(getattr(config, "channels", None), "email", None)
+    website = str(getattr(email, "footer_website", "") or "").strip()
+    if website.startswith("https://"):
+        lines.insert(0, website)
     offer = getattr(getattr(config, "product", None), "offer", None)
     url = str(getattr(offer, "booking_url", "") or "").strip()
     if getattr(email, "booking_link_in_footer", False) is True and url.startswith("https://"):
@@ -736,6 +755,68 @@ CODEX_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$")
 
 
+# What a route can be keyed by: an agent ("researcher") or one of its tasks
+# ("writer.write_sequence"). These are the labels every brain call carries, so
+# a mistyped key is refused instead of silently never matching anything.
+ROUTABLE_TASKS: dict[str, tuple[str, ...]] = {
+    "scout": ("score_contacts",),
+    "researcher": ("company_brief",),
+    "writer": ("write_sequence", "personal_email", "fix_draft", "humanize",
+               "suggest_offers", "partnership_proposal"),
+    "reviewer": ("draft_review",),
+    "handler": ("classify_intent", "generate_response", "fix_reply", "humanize"),
+}
+
+
+class BrainRoute(BaseModel):
+    """The provider and model for one purpose. A missing provider means the
+    default one; a missing model means that provider's own default (not the
+    default route's model, which may not exist on another provider)."""
+
+    provider: str = ""
+    model: str = ""
+    reasoning_effort: str = ""  # codex only
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _valid_provider(cls, v) -> str:
+        v = str(v or "").strip().lower()
+        if v and v not in BRAIN_PROVIDERS:
+            raise ValueError(
+                f"'{v}' is not a supported brain provider. "
+                f"Use one of: {', '.join(BRAIN_PROVIDERS)}."
+            )
+        return v
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _valid_model(cls, v) -> str:
+        v = str(v or "").strip()
+        if v and not _MODEL_NAME_RE.match(v):
+            raise ValueError(f"'{v}' is not a valid model name.")
+        return v
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _valid_effort(cls, v) -> str:
+        v = str(v or "").strip().lower()
+        if v and v not in CODEX_REASONING_EFFORTS:
+            raise ValueError(
+                f"'{v}' is not a valid reasoning effort. "
+                f"Use one of: {', '.join(CODEX_REASONING_EFFORTS)}."
+            )
+        return v
+
+
+def route_keys() -> list[str]:
+    """Every key ``brain.routes`` accepts."""
+    keys = []
+    for agent, tasks in ROUTABLE_TASKS.items():
+        keys.append(agent)
+        keys.extend(f"{agent}.{t}" for t in tasks)
+    return keys
+
+
 class BrainConfig(BaseModel):
     """Which subscription Sellbird thinks with.
 
@@ -749,6 +830,28 @@ class BrainConfig(BaseModel):
     provider: str = "claude"
     model: str = ""  # empty = the provider's own default
     reasoning_effort: str = ""  # codex only; empty = model default
+    # Different purposes can think with different models, even on different
+    # providers: {"researcher": {"provider": "antigravity", "model": "..."}}.
+    # A purpose with no route uses provider/model above. The most specific key
+    # wins ("writer.fix_draft" over "writer"). Nothing falls back: a purpose
+    # whose provider is down gets no answer, never another provider's.
+    routes: dict[str, BrainRoute] = {}
+
+    @field_validator("routes", mode="before")
+    @classmethod
+    def _valid_routes(cls, v):
+        if v in (None, ""):
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("routes must be a mapping of purpose to {provider, model}.")
+        known = route_keys()
+        for key in v:
+            if str(key).strip().lower() not in known:
+                raise ValueError(
+                    f"'{key}' is not something a route can be set for. Use one of: "
+                    f"{', '.join(known)}."
+                )
+        return {str(k).strip().lower(): r for k, r in v.items()}
 
     @field_validator("provider", mode="before")
     @classmethod
@@ -800,6 +903,12 @@ class WriterConfig(BaseModel):
     # mentioning), and write email 1 from that. A company with nothing
     # specific and checkable to say about it is not written to at all.
     research: bool = False
+    # With research on, also search the news for each company (a raise, a
+    # launch, a hire) and give the brief any item that is clearly about it.
+    # Needs SERPER_API_KEY or TINYFISH_API_KEY in .env; one search per
+    # company researched. Search results are text from outside, fenced as
+    # untrusted. Off by default.
+    research_news: bool = False
     # After drafting, a second brain call checks the email against the facts
     # and your rules, and fixes it. The Outbox still gets every draft, with
     # the verdict next to it: a person always makes the final call.

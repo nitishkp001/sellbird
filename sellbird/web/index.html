@@ -89,6 +89,7 @@
       <div class="nav-label">Pipeline</div>
       <button onclick="showTab('signals', this)"><svg class="icon" aria-hidden="true"><use href="#i-signals"/></svg><span class="label">Signals</span><span class="nav-count" id="nav-signals"></span></button>
       <button onclick="showTab('discover', this)"><svg class="icon" aria-hidden="true"><use href="#i-discover"/></svg><span class="label">Discover</span></button>
+      <button onclick="showTab('quickruns', this)"><svg class="icon" aria-hidden="true"><use href="#i-discover"/></svg><span class="label">Quick runs</span></button>
       <button onclick="showTab('companies', this)"><svg class="icon" aria-hidden="true"><use href="#i-companies"/></svg><span class="label">Companies</span></button>
       <button onclick="showTab('prospects', this)"><svg class="icon" aria-hidden="true"><use href="#i-contacts"/></svg><span class="label">Contacts</span></button>
       <button onclick="showTab('campaigns', this)"><svg class="icon" aria-hidden="true"><use href="#i-campaigns"/></svg><span class="label">Campaigns</span></button>
@@ -598,6 +599,17 @@
   </div>
 </div>
 
+<div id="quickruns" class="section">
+  <div class="section-head">
+    <div>
+      <h2>Quick runs</h2>
+      <p>Run a search for new companies right now, with one click. Use it on days the
+         scheduled run was missed because your computer was off.</p>
+    </div>
+  </div>
+  <div id="quickruns-content"></div>
+</div>
+
 <div id="partnerships" class="section"><h1>Partnerships</h1><div id="partnerships-content"></div></div>
 </div>
 </main>
@@ -605,5 +617,6 @@
 
 <script src="/static/app.js"></script>
 <script src="/static/partnerships.js"></script>
+<script src="/static/quickruns.js"></script>
 </body>
 </html>

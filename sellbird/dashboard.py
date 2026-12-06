@@ -759,7 +759,26 @@ async def get_companies():
     except Exception as e:
         # A config that won't load must not take the Companies tab down with it.
         logger.warning(f"Company fit unavailable: {e}")
+    try:
+        await _add_partner_fit(rows)
+    except Exception as e:
+        logger.warning(f"Partner fit unavailable: {e}")
     return rows[:COMPANIES_TAB_LIMIT]
+
+
+async def _add_partner_fit(rows: list[dict]) -> None:
+    """partner_fit / partner_tier / partner_reasons on each company row (sellbird.partner_fit)."""
+    from sellbird.partner_fit import partner_fit
+    people: dict[str, list[dict]] = {}
+    for p in await query_db("SELECT company_id, title, email_status, status FROM prospects"):
+        people.setdefault(p["company_id"], []).append(p)
+    tech: dict[str, list[str]] = {}
+    for o in await query_db("SELECT company_id, value_text FROM observations WHERE signal_code = 'TECH_STACK'"):
+        tech.setdefault(o["company_id"], []).append(o["value_text"] or "")
+    for c in rows:
+        c["partner_fit"], c["partner_tier"], c["partner_reasons"] = partner_fit(
+            c, people.get(c["id"], []), tech.get(c["id"], []))
+        c.pop("research_json", None)      # read for the score; not needed by the page
 
 
 @app.get("/api/export/companies.csv")
@@ -1489,7 +1508,8 @@ async def outbox_edit(item_id: str, request: Request):
         footer = _compliance_view()["footer"]
         if item.get("kind") == "sequence" and footer and not text.rstrip().endswith(footer):
             checked = text.rstrip() + "\n\n" + footer  # as the Sender will send it
-        gate = pre_send_check("reviewer@example.com", subject, checked)
+        gate = pre_send_check("reviewer@example.com", subject, checked,
+                              footer=footer if item.get("kind") == "sequence" else "")
         from sellbird.email_style import style_problems
         prospect = await state.get_prospect(item.get("prospect_id") or "")
         names = [n for n in (getattr(prospect, "company", ""), getattr(prospect, "first_name", ""),
@@ -2121,6 +2141,10 @@ async def start_discovery(request: Request):
     Discovery takes minutes, not milliseconds — holding the request open
     would just time out. Progress shows up in the run log.
     """
+    return await _launch_discovery(await request.json())
+
+
+async def _launch_discovery(body: dict):
     global _discovery_task, _discovery_report
 
     if _discovery_task and not _discovery_task.done():
@@ -2129,9 +2153,8 @@ async def start_discovery(request: Request):
     try:
         from sellbird.collectors.discover import PROVIDERS
         from sellbird.config import load_config
-        from sellbird.pipeline import run_prospecting
+        from sellbird.pipeline import record_preset_run, run_prospecting
 
-        body = await request.json()
         provider = body.get("provider") or ""
         if provider not in PROVIDERS:
             return JSONResponse({"success": False,
@@ -2160,6 +2183,9 @@ async def start_discovery(request: Request):
                 # is free, and it is what makes the results worth anything.
                 result = await run_prospecting(state, config, provider, queries,
                                                max_spend=max_spend)
+                if body.get("preset"):
+                    await record_preset_run(state, str(body["preset"]), result,
+                                            source="dashboard")
                 _discovery_report = {
                     **(result.discover or {}),
                     "profiled_companies": result.profiled_companies,
@@ -2175,6 +2201,92 @@ async def start_discovery(request: Request):
         return {"success": True, "queries": len(queries)}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+# ── Quick runs: the search presets, one click each ──
+#
+# The same discovery run as the Discover tab, with the choices made: the
+# preset's own search, the first search provider that has a key, and a small
+# spend cap. For the days a scheduled run was missed because the computer was off.
+
+QUICK_RUNS = [
+    {"key": "funding", "title": "Recently funded",
+     "blurb": "Companies announcing a raise on their own site in the last 18 months."},
+    {"key": "yc", "title": "YC startups",
+     "blurb": "Startups whose own site says Y Combinator backed them."},
+    {"key": "accelerator", "title": "Accelerator startups",
+     "blurb": "Startups backed by Techstars, Antler, Entrepreneur First, 500 Global and others."},
+    {"key": "hiring", "title": "Hiring for your roles",
+     "blurb": "Companies whose careers pages list one of your hiring_signals roles."},
+]
+QUICK_RUN_CAP = 0.10
+QUICK_PROVIDERS = ("serper", "tinyfish", "dataforseo_serp")
+
+
+def _quick_provider(env: dict) -> str:
+    """The first search provider that has its key, or ''."""
+    from sellbird.collectors.discover import PROVIDERS
+    for key in QUICK_PROVIDERS:
+        provider = PROVIDERS.get(key)
+        if provider is not None and not provider.missing_keys(env):
+            return key
+    return ""
+
+
+@app.get("/api/quickruns")
+async def get_quick_runs():
+    try:
+        from sellbird.collectors.discover import PROVIDERS, estimate_cost
+        from sellbird.config import load_config, load_env
+        from sellbird.pipeline import last_preset_run
+
+        state = _state()
+        await state.init_db()
+        config = load_config()
+        provider = _quick_provider(load_env().model_dump())
+        cards = []
+        for run in QUICK_RUNS:
+            problem = ""
+            cost = 0.0
+            queries = 0
+            if not provider:
+                problem = ("Needs a search key: add SERPER_API_KEY, TINYFISH_API_KEY or "
+                           "DataForSEO to .env.")
+            else:
+                try:
+                    qs = _discovery_queries({"preset": run["key"], "provider": provider}, config)
+                    queries = len(qs)
+                    cost = round(estimate_cost(provider, qs), 4)
+                except ValueError as e:
+                    problem = str(e)
+            cards.append({**run, "problem": problem, "queries": queries, "cost": cost,
+                          "last": await last_preset_run(state, run["key"])})
+        return {
+            "cards": cards,
+            "provider": PROVIDERS[provider].label if provider else "",
+            "cap": QUICK_RUN_CAP,
+            "running": bool(_discovery_task and not _discovery_task.done()),
+            "running_kind": _discovery_kind,
+            "unprofiled": await state.count_companies_needing_profile(),
+            "last_report": _discovery_report,
+        }
+    except Exception as e:
+        logger.exception("quick runs failed")
+        return {"cards": [], "error": str(e)}
+
+
+@app.post("/api/quickruns/{key}/run")
+async def start_quick_run(key: str):
+    from sellbird.config import load_env
+
+    if key not in {r["key"] for r in QUICK_RUNS}:
+        return JSONResponse({"success": False, "message": f"unknown run {key!r}"}, status_code=404)
+    provider = _quick_provider(load_env().model_dump())
+    if not provider:
+        return JSONResponse({"success": False, "message": "no search key is set in .env"},
+                            status_code=400)
+    return await _launch_discovery({"provider": provider, "preset": key,
+                                    "max_spend": QUICK_RUN_CAP})
 
 
 @app.post("/api/profile/run")

@@ -48,12 +48,14 @@ class MailIdentity:
 
 
 def identity_from_config(config) -> MailIdentity:
-    """The install's main mailbox: persona email and name (blank when the
-    config has no persona, as in some tests)."""
+    """The install's main mailbox: persona email, and persona.sender_name or
+    else persona.name as the From name (blank when the config has no persona,
+    as in some tests)."""
     persona = getattr(config, "persona", None)
+    shown = str(getattr(persona, "sender_name", "") or "").strip()
     return MailIdentity(
         address=(getattr(persona, "email", "") or "").strip(),
-        display_name=getattr(persona, "name", "") or "",
+        display_name=shown or getattr(persona, "name", "") or "",
     )
 
 

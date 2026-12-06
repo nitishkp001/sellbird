@@ -363,3 +363,14 @@ def test_the_shell_wires_the_move_button():
     js = open("sellbird/web/partnerships.js").read()
     assert "partnerCompanyAction" in js and "/api/partnerships/promote" in js
     assert "partnerCompanyAction" in open("sellbird/web/app.js").read()
+
+
+def test_the_companies_tab_flags_partner_candidates(client):
+    import sqlite3
+    with sqlite3.connect(str(dash.DB_PATH)) as db:
+        db.execute("UPDATE companies SET description='Branding and web design studio for clients.'")
+    [row] = client.get("/api/companies").json()
+    assert row["partner_tier"] == "high" and row["partner_fit"] >= 60 and row["partner_reasons"]
+    assert "research_json" not in row
+    js = open("sellbird/web/app.js").read()
+    assert "Partner candidates" in js and "isPartnerCandidate" in js

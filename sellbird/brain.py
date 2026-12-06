@@ -10,6 +10,7 @@ other one.
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -97,7 +98,8 @@ def _read_knowledge(folder: str, name: str) -> str:
 
 
 class Brain:
-    def __init__(self, state: StateManager, brain_config=None, transport=None):
+    def __init__(self, state: StateManager, brain_config=None, transport=None,
+                 _route: str = ""):
         """``transport``, when given, replaces the Claude and Codex CLIs: an
         ``async transport(prompt, *, agent, task, timeout, expect_json) -> str``
         that returns the model's text ("" on failure). It may carry a
@@ -112,6 +114,11 @@ class Brain:
         self.config = brain_config or BrainConfig()
         self.provider = self.config.provider
         self.model = self.config.model
+        # Set on the Brains built for brain.routes: they must not overwrite the
+        # default Brain's health record (one key, shared by the dashboard).
+        self._route = _route
+        self._route_brains: dict[str, "Brain"] = {}
+        self._warned_routes: set[str] = set()
         self.codex = None
         # Whether the last think_json got no reply at all (an outage, logout,
         # rate limit or timeout), as opposed to a reply that wasn't valid
@@ -136,6 +143,41 @@ class Brain:
             # Lazy import avoids a cycle (quota -> usage -> state).
             from sellbird.integrations.quota import QuotaClient
             self.quota = QuotaClient()
+        if transport is None and not _route:
+            self._build_routes()
+
+    def _build_routes(self) -> None:
+        """One Brain per configured route. They share this state, never inherit
+        a transport, and never fall back to the default provider."""
+        from sellbird.config import BrainConfig
+
+        for key, route in (self.config.routes or {}).items():
+            provider = route.provider or self.provider
+            model = route.model
+            if not model and provider == self.provider:
+                model = self.model
+            self._route_brains[key] = Brain(
+                self.state,
+                BrainConfig(provider=provider, model=model,
+                            reasoning_effort=route.reasoning_effort),
+                _route=key,
+            )
+
+    def route_for(self, agent: str = "", task: str = "") -> "Brain":
+        """The Brain that should answer this call: the most specific route
+        ("agent.task", then "agent"), else this one."""
+        if self._route_brains and agent:
+            for key in (f"{agent}.{task}" if task else "", agent):
+                if key and key in self._route_brains:
+                    return self._route_brains[key]
+        return self
+
+    def routes_summary(self) -> list[str]:
+        """One line per route, for the startup log and `sellbird status`."""
+        return [
+            f"{key}: {b.provider_label}" + (f" ({b.model})" if b.model else "")
+            for key, b in self._route_brains.items()
+        ]
 
     @property
     def provider_label(self) -> str:
@@ -168,6 +210,16 @@ class Brain:
         PROVIDER_RECHECK_SECONDS, so a persistent problem doesn't start
         runtimes every heartbeat.
         """
+        for key, child in self._route_brains.items():
+            problem = await child.preflight()
+            if problem and key not in self._warned_routes:
+                self._warned_routes.add(key)
+                logger.warning(
+                    f"Brain route '{key}' ({child.provider_label}) can't be used: {problem} "
+                    f"Calls for it get no answer until it's fixed; nothing falls back."
+                )
+            elif not problem:
+                self._warned_routes.discard(key)
         if self.provider == "antigravity":
             return await self._antigravity_preflight()
         if self.provider != "codex":
@@ -287,6 +339,8 @@ class Brain:
         await self._record_status("ok", "")
 
     async def _record_status(self, status: str, reason: str, **extra):
+        if self._route:
+            return  # the default Brain owns the shared status record
         try:
             await self.state.set_setting(BRAIN_STATUS_KEY, json.dumps({
                 "provider": self.provider, "status": status, "reason": reason[:500],
@@ -318,6 +372,12 @@ class Brain:
         if self.transport is not None:
             return await self._think_transport(prompt, expect_json=expect_json,
                                                timeout=timeout, agent=agent, task=task)
+        routed = self.route_for(agent, task)
+        if routed is not self:
+            return await routed.think(
+                prompt, session_id=session_id, expect_json=expect_json,
+                timeout=timeout, max_retries=max_retries, agent=agent, task=task,
+            )
         if self.provider == "codex":
             return await self._think_codex(
                 prompt, session_id=session_id, timeout=timeout,

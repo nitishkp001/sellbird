@@ -9,14 +9,14 @@ Two files, both plain text.
 **`sellbird.yaml`** — who Sellbird is and who it sells to:
 
 ```yaml
-persona:      { name, company, role, email, tone }
+persona:      { name, company, role, email, tone, sender_name }   # sender_name: the From name, e.g. "Alex | Acme" (default: name)
 product:      { name, description, pricing, key_benefits, objection_responses, offer }
 icp:          { industries, titles, company_size, geography, hiring_signals, geo_coordinates }
 channels:
   email:      { provider: gmail | microsoft | smtp | instantly, max_daily_sends, per_inbox_daily_cap,
                 require_approval, send_to_risky, min_write_score, max_bounce_rate, follow_ups, warmup, send_window, signature }
 usage:        { max_daily_claude_percent, heartbeat_interval_minutes, quiet_hours }
-brain:        { provider: claude | codex, model, reasoning_effort }   # optional; claude by default
+brain:        { provider: claude | codex | antigravity, model, reasoning_effort, routes }   # optional; claude by default
 writer:       { humanizer, site_facts, require_tip }   # optional; humanizer true adds one editing pass per batch using ~/.claude/skills/humanizer/SKILL.md
               # site_facts (default true): the Writer sees what the free homepage signals found (no structured data,
               # a stale or very small site, AI crawlers blocked) so an email can name one concrete thing to change.
@@ -38,7 +38,33 @@ sequence, so Claude calls and sends go to the best matches first.
 
 `max_daily_claude_percent` caps whichever subscription `brain.provider` uses (the name predates Codex support).
 
+### Different models for different purposes
+
+`brain.provider` and `brain.model` are the default for everything. `brain.routes` gives one purpose its own provider and model, so research can run on a cheap fast model while the emails are written by a stronger one:
+
+```yaml
+brain:
+  provider: claude
+  model: sonnet
+  routes:
+    researcher: { provider: antigravity, model: gemini-3.8-flash-high }
+    handler.classify_intent: { provider: antigravity, model: gemini-3.8-flash-high }
+```
+
+A key is an agent (`scout`, `researcher`, `writer`, `reviewer`, `handler`) or one of its tasks (`writer.write_sequence`, `writer.personal_email`, `writer.fix_draft`, `writer.humanize`, `writer.suggest_offers`, `writer.partnership_proposal`, `reviewer.draft_review`, `handler.classify_intent`, `handler.generate_response`, `handler.fix_reply`, `handler.humanize`, `scout.score_contacts`, `researcher.company_brief`). The most specific key wins. A mistyped key is refused when the config loads. Anything with no route, including training and setup, uses the default.
+
+- A route's `provider` defaults to the default provider. Its `model` defaults to that provider's own default, except on the default provider, where it keeps the default model.
+- Nothing falls back. If a route's provider is down, its calls get no answer and the log says so; they are never sent to another provider.
+- The daily quota gate, `sellbird status` and the dashboard follow the default provider only. Routed calls still appear in the usage ledger under their own provider.
+- Each route starts its own CLI, so every provider it names must be installed and logged in. `sellbird status --check` lists the routes, and the heartbeat warns once when one can't run.
+
 If `sellbird.local.yaml` exists it wins. It's gitignored, so a fork can carry real product configuration while the tracked `sellbird.yaml` stays a template — nobody publishes their positioning and pricing by accident.
+
+### Research and news
+
+`writer.research: true` reads each company's own pages (home, about, services; four at most) and boils them down to a short brief before the Writer drafts. A company whose pages give nothing specific and checkable is not written to.
+
+`writer.research_news: true` adds one news search per company researched, for a raise, a launch, a hire or an announcement. It needs `SERPER_API_KEY` (its news endpoint, with dates and sources) or `TINYFISH_API_KEY` (a plain search, no dates); with neither, research uses the site alone. Only results that name the company reach the model, fenced as untrusted text. A news item stays in the brief only when its link is one the search returned, and it reaches the Writer as a dated, sourced fact. News never decides whether a company is usable. Off by default; it costs one Serper credit per company researched.
 
 ### Commands
 

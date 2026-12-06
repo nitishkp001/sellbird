@@ -15,14 +15,48 @@ conversion does not, so profile the businesses you would actually contact,
 not every row you hold.
 """
 
+import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 logger = logging.getLogger("sellbird.pipeline")
 
 # How long a profile observation stays fresh. Re-reading a site every quarter
 # is what makes "they dropped their agency" a visible event.
 PROFILE_STALE_DAYS = 90
+
+
+def preset_run_key(preset: str) -> str:
+    return f"discovery_last_run_{preset or 'icp'}"
+
+
+async def record_preset_run(state, preset: str, result, source: str) -> None:
+    """Remember the last run of a search preset (funding, yc, ...), whoever
+    started it: the dashboard's Quick runs page shows it, so a day the
+    scheduled run was missed is visible. Never raises."""
+    try:
+        d = getattr(result, "discover", None) or {}
+        await state.set_setting(preset_run_key(preset), json.dumps({
+            "at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "source": source,
+            "new_companies": d.get("new_companies", 0),
+            "known_companies": d.get("known_companies", 0),
+            "cost": d.get("actual_cost", 0),
+            "profiled": getattr(result, "profiled_companies", 0),
+            "ok": d.get("queries_succeeded", 0) > 0,
+            "error": ((getattr(result, "errors", None) or [""])[0])[:200],
+        }))
+    except Exception as e:
+        logger.debug(f"couldn't record the {preset!r} run: {e}")
+
+
+async def last_preset_run(state, preset: str) -> dict | None:
+    try:
+        data = json.loads(await state.get_setting(preset_run_key(preset)) or "null")
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 @dataclass

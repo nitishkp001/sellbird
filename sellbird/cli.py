@@ -218,7 +218,13 @@ def cmd_status(args):
     async def _status():
         state = StateManager()
         await state.init_db()
-        summary = await state.get_state_summary()
+        from sellbird.main import _research_gate
+        try:
+            from sellbird.config import load_config
+            gate = _research_gate(load_config())
+        except Exception:
+            gate = False  # status must still print when the config is broken
+        summary = await state.get_state_summary(gate)
 
         print("\n  Sellbird Pipeline Status")
         print("  " + "=" * 40)
@@ -313,6 +319,8 @@ def cmd_status(args):
                 else:
                     print(f"  Brain:                {label} CLI isolation flags present "
                           "(login not checked: Claude is checked by its first call)")
+                for line in brain.routes_summary():
+                    print(f"  Brain route:          {line}")
         elif brain_status.get("status") == "paused":
             label = {"claude": "Claude", "codex": "Codex"}.get(brain_status.get("provider"), "Brain")
             print(f"  Brain:                {label} PAUSED since {brain_status.get('since', '?')}")
@@ -689,6 +697,8 @@ def cmd_discover(args):
             max_spend=args.max_spend, profile=not args.no_profile,
         )
         r = result.discover or {}
+        from sellbird.pipeline import record_preset_run
+        await record_preset_run(state, preset, result, source="scheduled or CLI")
         ran = r.get("queries_ran", 0)
         print(f"  DISCOVER — {r.get('found', 0)} results across "
               f"{ran} of {r.get('queries', 0)} queries")

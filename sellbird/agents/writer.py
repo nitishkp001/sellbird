@@ -24,6 +24,7 @@ from sellbird.email_style import (
 from sellbird.humanize import humanize, humanizer_enabled
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS
 from sellbird.models.campaign import Campaign, EmailStep
+from sellbird.news_search import search_company_news
 from sellbird.research import brief_facts, research_company
 from sellbird.state import WRITABLE_EMAIL_STATUSES, StateManager
 from sellbird.sending_mode import sync_sending_mode
@@ -376,6 +377,22 @@ class Writer:
     def review_enabled(self) -> bool:
         return bool(getattr(getattr(self.config, "writer", None), "review", False))
 
+    def _news_search(self):
+        """company -> news results, or None when writer.research_news is off
+        or no search key is set."""
+        if not getattr(getattr(self.config, "writer", None), "research_news", False):
+            return None
+        serper = getattr(self.env, "serper_api_key", "") or ""
+        tinyfish = getattr(self.env, "tinyfish_api_key", "") or ""
+        if not (serper or tinyfish):
+            logger.info("Writer: writer.research_news is on but there is no SERPER_API_KEY "
+                        "or TINYFISH_API_KEY; researching from the site alone.")
+            return None
+
+        async def search(company):
+            return await search_company_news(company, serper_key=serper, tinyfish_key=tinyfish)
+        return search
+
     async def _research_gate(self, prospects: list) -> list:
         """The prospects whose company has a usable research brief.
 
@@ -405,10 +422,13 @@ class Writer:
             logger.info(f"Writer: Researching {len(todo)} company(ies) before drafting.")
             gate = asyncio.Semaphore(RESEARCH_PARALLEL)
 
+            news = self._news_search()
+
             async def one(company):
                 async with gate:
                     try:
-                        await research_company(self.brain, self.state, company, offer=offer)
+                        await research_company(self.brain, self.state, company, offer=offer,
+                                               news=news)
                     except Exception as e:
                         logger.warning(f"Writer: research failed for {company.domain}: {e}")
 

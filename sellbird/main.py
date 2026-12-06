@@ -129,6 +129,11 @@ def seconds_until_quiet_hours_end(config: SellbirdConfig) -> int:
 PROSPECT_BACKLOG = 20
 
 
+def _research_gate(config) -> bool:
+    """Whether the Writer holds back prospects whose company has no usable research."""
+    return bool(getattr(getattr(config, "writer", None), "research", False))
+
+
 def _new_counts(summary: dict) -> tuple[int, int]:
     """(all 'new' prospects, the ones the Writer can draft for)."""
     prospects = summary.get("prospects") or {}
@@ -158,6 +163,7 @@ async def decide_next_action(
     state: StateManager,
     config: SellbirdConfig,
     summary: dict | None = None,
+    sending_blocked: bool = False,
 ) -> str:
     """Decide what Sellbird should do next based on current state.
 
@@ -166,13 +172,18 @@ async def decide_next_action(
     fully derivable from pipeline counts. This saves budget every cycle and
     removes a fragile LLM string-parsing step.
 
+    ``sending_blocked`` is set once a cycle has found that sending can't run
+    now (replies couldn't be read, or the brain is paused): drafts waiting to
+    deploy then don't count, so the cycle does the next job instead of
+    choosing a send that can't happen.
+
     Replies are not an action here: the handler rides along every cycle
     there is a mailbox or an open conversation to read. Making an open
     conversation the top priority starved everything else for as long as it
     stayed open, and one waiting on the prospect can stay open for weeks.
     """
     if summary is None:
-        summary = await state.get_state_summary()
+        summary = await state.get_state_summary(_research_gate(config))
 
     # Only prospects the Writer can draft for trigger writing: one with a
     # guessed email stays 'new' for good, and counting it starved Scout.
@@ -187,7 +198,7 @@ async def decide_next_action(
     email = getattr(getattr(config, "channels", None), "email", None)
     native_paused = (summary.get("sending_paused")
                      and getattr(email, "provider", "") != "instantly")
-    held = (legacy_sending_held(config) or native_paused
+    held = (legacy_sending_held(config) or native_paused or sending_blocked
             or not getattr(email, "enabled", True))
     deployable = 0 if held else draft_campaigns
 
@@ -203,6 +214,18 @@ async def decide_next_action(
 
     logger.info(f"Decision: {action} ({reason})")
     return action
+
+
+def _agent_tasks(action: str, scout, writer, analyst) -> list:
+    """The (name, coroutine) pairs an action runs, besides sending and replies."""
+    if action == "prospect":
+        # Analyst is cheap (no Claude calls): keep analytics fresh.
+        return [("prospect", scout.run()), ("analyze", analyst.run())]
+    if action == "write_campaign":
+        return [("write_campaign", writer.run())]
+    if action == "idle":
+        return [("analyze", analyst.run())]
+    return []
 
 
 def _cycle_limit() -> float:
@@ -320,6 +343,8 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
         + (f" ({brain.model})" if brain.model else "")
         + ". Change brain.provider in sellbird.yaml to switch."
     )
+    for line in getattr(brain, "routes_summary", list)():
+        logger.info(f"Brain route: {line}")
     for notice in (sending_notice(config), compliance_notice(config)):
         if notice:
             logger.warning("=" * 60)
@@ -410,6 +435,26 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             if not await brain.is_within_budget(
                 max_calls, max_percent=config.usage.max_daily_claude_percent
             ):
+                if sender.is_native:   # the sender itself honours the kill switch
+                    # Sending an approved first email needs no model call, so the
+                    # budget doesn't hold it. Replies aren't read (that takes the
+                    # model), so follow-ups and replies wait for the budget.
+                    logger.info(
+                        f"{brain.provider_label} usage limit reached "
+                        f"({config.usage.max_daily_claude_percent}% of quota or "
+                        f"{max_calls} calls): sending approved first emails only. "
+                        "Replies, follow-ups, writing and research wait for the budget."
+                    )
+                    sender.first_only = True
+                    try:
+                        await asyncio.wait_for(sender.run(), timeout=CONFIGURED_CYCLE_TIMEOUT_SECONDS)
+                    except Exception as e:
+                        logger.error(f"Sending while the budget is spent failed: {e}")
+                    finally:
+                        sender.first_only = False
+                    if await _interruptible_sleep(interval, stop_event):
+                        break
+                    continue
                 logger.info(
                     f"{brain.provider_label} usage limit reached "
                     f"({config.usage.max_daily_claude_percent}% of quota or "
@@ -427,7 +472,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                 action = "quiet_hours_send"
             else:
                 logger.info("Checking pipeline state...")
-                summary = await state.get_state_summary()
+                summary = await state.get_state_summary(_research_gate(config))
                 action = await decide_next_action(brain, state, config, summary=summary)
 
             # 5. Execute — run independent agents in parallel where possible
@@ -437,14 +482,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             has_open_convos = (summary.get("open_conversations", 0)
                                + summary.get("auto_reply_handoffs", 0)) > 0
 
-            if action == "prospect":
-                tasks.append(("prospect", scout.run()))
-                # Analyst is cheap (no Claude calls) — keep analytics fresh
-                tasks.append(("analyze", analyst.run()))
-            elif action == "write_campaign":
-                tasks.append(("write_campaign", writer.run()))
-            elif action == "idle":
-                tasks.append(("analyze", analyst.run()))
+            tasks.extend(_agent_tasks(action, scout, writer, analyst))
 
             # Sending happens after the reply readers have finished (see the
             # phases below): the handler's stop-on-reply must cancel follow-ups
@@ -490,6 +528,13 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                     held = send_hold_reason(unread, paused, getattr(handler, "last_read_problem", ""))
                     if held is not None:
                         await record_send_phase(state, held)
+                    if action == "send_campaign":
+                        # Choosing the send again every cycle would starve the
+                        # writer and the scout for as long as sending is blocked
+                        # (a Gmail sign-in that expired, say): do the next job.
+                        action = await decide_next_action(
+                            brain, state, config, summary=summary, sending_blocked=True)
+                        others = others + _agent_tasks(action, scout, writer, analyst)
                 else:
                     await record_send_phase(state, send_hold_reason([], "", ""))
                     await _run_agents([(name, run()) for name, run in send_tasks])

@@ -46,6 +46,10 @@ def fast(monkeypatch):
         return drafts
     monkeypatch.setattr(humanize, 'humanize', no_polish)
 
+    async def fake_pdf(markup):
+        return b'%PDF-1.7 fictional'
+    monkeypatch.setattr(p, 'to_pdf', fake_pdf)     # no Chromium in these tests
+
 
 async def seed(store, **changes):
     await store.import_records([row(**{'email_subject': '', 'email_body': '', 'pdf_observation': '', **changes})])
@@ -109,9 +113,10 @@ async def test_who_is_not_ready(store):
     for r in await store.query('SELECT id FROM partnership_accounts ORDER BY external_id'):
         a = await store.account(r['id'])
         reasons[a['record']['id']] = p.draftable_for_bulk(a)
+    # A2 has no angle: the bulk step drafts one, so it is in scope.
     # A3 and A5 have only a general inbox: they need a direct email found, so they are in scope;
     # A5 already has a draft, which can't be queued without one.
-    assert reasons == {'A1': 'already drafted', 'A2': 'no partnership angle', 'A3': '',
+    assert reasons == {'A1': 'already drafted', 'A2': '', 'A3': '',
                        'A4': '', 'A5': '', 'A6': 'no named decision maker'}
 
 
@@ -253,3 +258,80 @@ async def test_all_accounts_load_the_same_as_one_at_a_time(store):
     ids = [r['id'] for r in await store.query('SELECT id FROM partnership_accounts ORDER BY external_id')]
     await store.event(ids[0], {'kind': 'note', 'idempotency_key': 'k1', 'detail': 'invented'})
     assert await store.accounts() == [await store.account(i) for i in ids]
+
+
+# ── the drafted offer and the brief ──
+
+PROPOSAL = {'angle': 'A payment reconciliation service for their commerce builds.',
+            'proposal': 'We would own the reconciliation service end to end, alongside the integrations they already list.',
+            'first_engagement': 'One bounded integration, with scope, acceptance criteria and handover agreed first.'}
+
+
+class ProposingBrain(FakeBrain):
+    async def think_json(self, *a, task='', **k):
+        self.calls += 1
+        self.last_task = task
+        return PROPOSAL if task == 'partnership_proposal' else DRAFT
+
+
+@pytest.mark.asyncio
+async def test_a_missing_offer_is_drafted_marked_and_turned_into_a_brief(store, cfg, monkeypatch):
+    aid = await seed(store, partnership_angle='', pdf_proposal='', pdf_pilot='')
+
+    async def research(*a, **k):
+        return BRIEF
+    monkeypatch.setattr('sellbird.research.research_company', research)
+    result = await p.bulk_draft(store, ProposingBrain(), cfg)
+    a = await store.account(aid)
+    record = a['record']
+    assert result['drafted'] == 1 and result['briefs'] == 1 and not result['failed'] and not result['skipped']
+    assert record['partnership_angle'] == PROPOSAL['angle'] and record['pdf_pilot'] == PROPOSAL['first_engagement']
+    assert record['proposal_origin'] == 'drafted' and record['email_body'] == DRAFT['body']
+    assert len(a['assets']) == 1 and not a['assets'][0]['approved']          # made for review, never approved
+    assert not a['emails']                                                   # nothing queued
+
+
+@pytest.mark.asyncio
+async def test_editing_the_drafted_offer_makes_it_the_operators(store, cfg, monkeypatch):
+    aid = await seed(store, partnership_angle='', pdf_proposal='', pdf_pilot='', pdf_observation='Hand-written, sourced.')
+    await p.bulk_draft(store, ProposingBrain(), cfg)
+    assert (await store.account(aid))['record']['proposal_origin'] == 'drafted'
+    edited = await store.update(aid, {'pdf_pilot': 'A two-week paid discovery, scoped together.'})
+    assert 'proposal_origin' not in edited['record']
+
+
+@pytest.mark.asyncio
+async def test_an_offer_written_by_hand_is_never_overwritten(store, cfg, monkeypatch):
+    aid = await seed(store, partnership_angle='My own angle.', pdf_proposal='', pdf_pilot='My own first project.',
+                     pdf_observation='Hand-written, sourced.')
+    await p.bulk_draft(store, ProposingBrain(), cfg)
+    record = (await store.account(aid))['record']
+    assert record['partnership_angle'] == 'My own angle.' and record['pdf_pilot'] == 'My own first project.'
+    assert record['pdf_proposal'] == PROPOSAL['proposal']
+
+
+@pytest.mark.asyncio
+async def test_no_usable_offer_skips_without_saving_or_drafting(store, cfg, monkeypatch):
+    aid = await seed(store, partnership_angle='', pdf_proposal='', pdf_pilot='', pdf_observation='Hand-written, sourced.')
+
+    class Silent(FakeBrain):
+        async def think_json(self, *a, task='', **k):
+            self.calls += 1
+            return None if task == 'partnership_proposal' else DRAFT
+    result = await p.bulk_draft(store, Silent(), cfg)
+    record = (await store.account(aid))['record']
+    assert result['drafted'] == 0 and result['skipped'][0]['why'].startswith('could not draft')
+    assert not record.get('partnership_angle') and not record.get('email_body') and 'proposal_origin' not in record
+
+
+@pytest.mark.asyncio
+async def test_a_brief_that_fails_is_reported_but_keeps_the_draft(store, cfg, monkeypatch):
+    aid = await seed(store, pdf_observation='Hand-written, sourced.')
+
+    async def broken_pdf(markup):
+        raise ValueError('This brief is too long.')
+    monkeypatch.setattr(p, 'to_pdf', broken_pdf)
+    result = await p.bulk_draft(store, ProposingBrain(), cfg)
+    assert result['drafted'] == 1 and result['briefs'] == 0
+    assert 'brief PDF failed' in result['failed'][0]['why']
+    assert (await store.account(aid))['record']['email_body'] == DRAFT['body']

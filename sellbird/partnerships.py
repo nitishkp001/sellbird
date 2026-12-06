@@ -432,6 +432,8 @@ class PartnershipStore:
             record.pop('email_review',None)     # the LLM review described the old wording
         if record.get('pdf_observation')!=account['record'].get('pdf_observation'):
             record.pop('observation_origin',None)   # the operator wrote or edited it: it is theirs now
+        if any(record.get(k)!=account['record'].get(k) for k in PROPOSAL_FIELDS):
+            record.pop('proposal_origin',None)      # likewise for the drafted component and first engagement
         if record.get('direct_email') and not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',record['direct_email']):
             raise ValueError('Enter a valid direct business email.')
         pid = account['prospect_id']
@@ -694,7 +696,7 @@ async def draft_account_email(s,aid:str,brain=None,config=None):
     if not r.get('pdf_observation') or not r.get('partnership_angle') or not brand.get('name'):
         raise HTTPException(422,'Save a sourced observation, partnership angle and brand settings first.')
     config=config or load_config();brain=brain or Brain(s.state,config.brain)
-    prompt=('Write one plain-text agency partnership introduction, 80–125 words. Use a specific observation, a concrete component offer, relevant proof, and one short-call question. The agency retains the client and pricing. Use a personal greeting and signature. Do not invent projects, capacity, numbers, clients or skills gaps. Avoid hype, flattery, em dashes, attachments claims and unprovided links. Return ONLY JSON with subject and body. '+UNTRUSTED_RULE+'\n'+fence(json.dumps({'recipient':r.get('target_person'),'company':r['company'],'observation':r['pdf_observation'],'component':r['partnership_angle'],'brand':brand}), 'reviewed partnership facts'))
+    prompt=('Write one plain-text agency partnership introduction, 80–125 words. Use a specific observation, a concrete component offer, relevant proof, and one short-call question. The agency retains the client and pricing. Use a personal greeting and signature. Do not invent projects, capacity, numbers, clients or skills gaps. Avoid hype, flattery, em dashes, attachments claims and unprovided links. Subject: 2-6 words in sentence case (capitalise the first word and proper nouns only). Return ONLY JSON with subject and body. '+UNTRUSTED_RULE+'\n'+fence(json.dumps({'recipient':r.get('target_person'),'company':r['company'],'observation':r['pdf_observation'],'component':r['partnership_angle'],'brand':brand}), 'reviewed partnership facts'))
     if r.get('observation_origin')=='research':
         prompt+=('\nThe observation was found by automated research on their website and nobody has checked it yet: '
                  'use it as written, state it no more strongly than it reads, and add nothing to it.')
@@ -723,14 +725,13 @@ async def draft_account_email(s,aid:str,brain=None,config=None):
 def draftable_for_bulk(account:dict)->str:
     """'' when the bulk step can make this account ready to queue, else why not.
     Queuing needs a named person's direct email (a general inbox is never used as a
-    named contact), so an account needs a decision maker and a site to find it on."""
+    named contact), so an account needs a decision maker and a site to find it on.
+    A missing angle is no reason to skip: the bulk step drafts one from the research."""
     r=account['record']
     if account.get('stopped'):
         return 'stopped'
-    if r.get('email_body') and r.get('direct_email'):
+    if r.get('email_body') and r.get('direct_email') and r.get('pdf_proposal') and r.get('pdf_pilot'):
         return 'already drafted'
-    if not r.get('partnership_angle'):
-        return 'no partnership angle'
     if not _person_name(r.get('target_person','')):
         return 'no named decision maker'
     if not (r.get('direct_email') or _domain_of(r)):
@@ -796,8 +797,64 @@ async def research_observation(s,brain,config,account:dict):
     return observation
 
 
+PROPOSAL_FIELDS = ('partnership_angle', 'pdf_proposal', 'pdf_pilot')
+
+
+async def draft_proposal(s,brain,config,account:dict):
+    """Draft the component we could own and a first engagement from the observation, for the brief and
+    the email. Saved as proposal_origin 'drafted' until the operator edits them. Fields already filled are
+    kept. None when the writer gave nothing usable (nothing is saved then)."""
+    from sellbird.untrusted import fence, UNTRUSTED_RULE
+    r=account['record']
+    if all(r.get(k) for k in PROPOSAL_FIELDS):
+        return r
+    if not r.get('pdf_observation'):
+        return None
+    brand=await s.setting('brand',{})
+    company=await s.state.get_company(account['company_id']) if account.get('company_id') else None
+    brief={}
+    if company is not None:
+        try:
+            brief,_=await s.state.get_company_research(company.id)
+        except Exception:
+            brief={}
+    offer=getattr(getattr(config.product,'offer',None),'primary','') or ''
+    facts={'company':r.get('company',''),'observation':r['pdf_observation'],
+           'what_they_do':(brief or {}).get('summary',''),'their_services':(brief or {}).get('offerings',[]),
+           'our_offer':offer,'our_proof':brand.get('proof',''),'our_partnership_offer':brand.get('offer','')}
+    prompt=('Propose how the sender could partner with this agency, as a discussion proposal. Return ONLY JSON with '
+            '"angle" (one sentence: the specific backend or engineering component the sender could own for the agency\'s '
+            'client projects), "proposal" (two or three sentences on that component and how it fits the work the agency '
+            'already does) and "first_engagement" (one or two sentences: a small, bounded, paid first project, with scope, '
+            'acceptance criteria and handover agreed first). Base it only on the facts. Do not claim they lack skills, '
+            'have a live brief, or need help; do not invent clients, projects, numbers, prices or dates. The agency keeps '
+            'its client relationship and pricing. Write as the company (we / our team). '+UNTRUSTED_RULE+'\n'
+            +fence(json.dumps(facts),'research about the agency and the sender\'s own offer'))
+    result=await brain.think_json(prompt,session_id='sellbird-partnership-proposal',agent='writer',task='partnership_proposal')
+    if not isinstance(result,dict):
+        return None
+    drafted={'partnership_angle':result.get('angle'),'pdf_proposal':result.get('proposal'),'pdf_pilot':result.get('first_engagement')}
+    changes={k:str(v).strip()[:1200] for k,v in drafted.items() if isinstance(v,str) and v.strip() and not r.get(k)}
+    if not changes:
+        return None
+    saved=await s.update(account['id'],changes)
+    await s._set_server_field(account['id'],'proposal_origin','drafted')
+    return saved
+
+
+async def generate_brief_files(s,aid):
+    """Generate the brief PDF (and its saved HTML and PDF files) for an account that has all it needs.
+    Returns the asset id, or '' with the reason when it can't be made."""
+    try:
+        asset=await s.create_asset(aid)
+        await s.save_files(aid,asset)
+        return asset,''
+    except (ValueError,OSError) as exc:
+        return '',str(exc)
+
+
 _BULK_TASKS=set()
-BULK_DRAFT={'running':False,'total':0,'done':0,'drafted':0,'emails_found':0,'skipped':[],'failed':[],'current':''}
+BULK_DRAFT={'running':False,'total':0,'done':0,'drafted':0,'emails_found':0,'briefs':0,'skipped':[],'failed':[],'current':''}
 
 
 async def bulk_draft(s,brain=None,config=None,env=None,finder=None,claimed=False):
@@ -805,15 +862,17 @@ async def bulk_draft(s,brain=None,config=None,env=None,finder=None,claimed=False
     1. find and verify the decision maker's direct email (no model call), else skip;
     2. research a sourced observation from the company's own pages, else skip
        (never an invented one);
-    3. draft, humanize and review the email.
-    Steps an account already has are not redone. Nothing is queued or sent.
+    3. draft the component we could own and a first engagement, marked 'drafted' until edited;
+    4. draft, humanize and review the email;
+    5. generate the brief PDF and save it as company-named files (for review and approval).
+    Steps an account already has are not redone. Nothing is approved, queued or sent.
     ``claimed``: the caller already set BULK_DRAFT['running'] (with no await in between
     checking and setting it, so two starts can't both get through)."""
     from sellbird.brain import Brain
     from sellbird.config import load_config
     if BULK_DRAFT['running'] and not claimed:
         raise ValueError('A bulk draft is already running.')
-    BULK_DRAFT.update(running=True,total=0,done=0,drafted=0,emails_found=0,skipped=[],failed=[],current='')
+    BULK_DRAFT.update(running=True,total=0,done=0,drafted=0,emails_found=0,briefs=0,skipped=[],failed=[],current='')
     try:
         if not (await s.setting('brand',{})).get('name'):
             raise ValueError('Save your brand settings (company name) first.')
@@ -830,14 +889,25 @@ async def bulk_draft(s,brain=None,config=None,env=None,finder=None,claimed=False
                         continue
                     BULK_DRAFT['emails_found']+=1
                     a=await s.account(a['id'])
-                if a['record'].get('email_body'):
-                    continue
                 if not a['record'].get('pdf_observation'):
                     if not await research_observation(s,brain,config,a):
                         BULK_DRAFT['skipped'].append({'company':name,'why':'nothing specific and checkable found on their site'})
                         continue
-                await draft_account_email(s,a['id'],brain,config)
-                BULK_DRAFT['drafted']+=1
+                    a=await s.account(a['id'])
+                if not all(a['record'].get(k) for k in PROPOSAL_FIELDS):
+                    if not await draft_proposal(s,brain,config,a):
+                        BULK_DRAFT['skipped'].append({'company':name,'why':'could not draft a component and first engagement'})
+                        continue
+                    a=await s.account(a['id'])
+                if not a['record'].get('email_body'):
+                    await draft_account_email(s,a['id'],brain,config)
+                    BULK_DRAFT['drafted']+=1
+                if not a['assets']:
+                    asset,why=await generate_brief_files(s,a['id'])
+                    if asset:
+                        BULK_DRAFT['briefs']+=1
+                    else:
+                        BULK_DRAFT['failed'].append({'company':name,'why':'email drafted, but the brief PDF failed: '+why[:200]})
             except HTTPException as exc:
                 BULK_DRAFT['failed'].append({'company':name,'why':str(exc.detail)})
             except Exception as exc:

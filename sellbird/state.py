@@ -2368,16 +2368,37 @@ class StateManager:
                         return True
         return False
 
-    async def count_writable_prospects(self) -> int:
-        """New prospects the Writer can draft for (a deliverable email)."""
+    async def count_writable_prospects(self, research_gate: bool = False) -> int:
+        """New prospects the Writer can draft for (a deliverable email).
+
+        With ``research_gate`` (writer.research on), a prospect whose company
+        has a fresh research brief with nothing usable in it isn't counted:
+        the Writer holds it back every cycle until the brief goes stale, and
+        counting it made the heartbeat choose "write" forever, so Scout never
+        ran. A company with no brief yet still counts: the Writer researches it.
+        """
+        from sellbird.research import BRIEF_MAX_AGE
         marks = ",".join("?" for _ in WRITABLE_EMAIL_STATUSES)
+        held = ""
+        params: list = list(WRITABLE_EMAIL_STATUSES)
+        if research_gate:
+            cutoff = (_utcnow() - BRIEF_MAX_AGE).isoformat()
+            held = """AND NOT (p.company_id != '' AND EXISTS (
+                          SELECT 1 FROM companies rc
+                          WHERE rc.id = p.company_id
+                            AND COALESCE(rc.research_json, '') != ''
+                            AND json_valid(rc.research_json)
+                            AND COALESCE(json_extract(rc.research_json, '$.usable'), 0) = 0
+                            AND datetime(rc.research_checked_at) >= datetime(?)))"""
+            params.append(cutoff)
         async with self._connect() as db:
             async with db.execute(
                 f"""SELECT COUNT(*) FROM prospects p
                     WHERE status = 'new' AND email != ''
                       AND email_status IN ({marks}) AND NOT {_company_answered('p')}
-                      AND NOT {_in_partnership_track('p')}""",
-                WRITABLE_EMAIL_STATUSES,
+                      AND NOT {_in_partnership_track('p')}
+                      {held}""",
+                params,
             ) as cursor:
                 return (await cursor.fetchone())[0]
 
@@ -2846,7 +2867,7 @@ class StateManager:
 
     # ── Summary for Decision Making ──
 
-    async def get_state_summary(self) -> dict:
+    async def get_state_summary(self, research_gate: bool = False) -> dict:
         prospect_counts = await self.count_prospects_by_status()
         today = date.today().isoformat()
         async with self._connect() as db:
@@ -2880,7 +2901,7 @@ class StateManager:
             # The 'new' prospects the Writer can act on. A guessed or invalid
             # address stays 'new' forever, so deciding from the raw count
             # would keep choosing write_campaign with nothing to write.
-            "writable_prospects": await self.count_writable_prospects(),
+            "writable_prospects": await self.count_writable_prospects(research_gate),
             # Unusable ones found in the last day: the heartbeat pauses
             # prospecting for the day when these alone fill the backlog.
             "recent_unusable_prospects": await self.count_recent_unusable_prospects(),

@@ -123,6 +123,10 @@ class Sender:
         # zones): only cold email goes, inside its window; replies wait for
         # the operator's own hours, as they always have.
         self.cold_only = False
+        # Set by the heartbeat while the brain budget is spent: only approved
+        # first emails go. Nothing reads replies then, so a follow-up or a reply
+        # could go to someone who has answered; a first email starts a new thread.
+        self.first_only = False
         # The last drain couldn't ask Precleared: quiet hours wake only for
         # cold email it has already cleared until a drain outside them has run.
         self.compliance_held = False
@@ -895,6 +899,7 @@ class Sender:
             prospect=prospect, allow_risky=allow_risky, kind=item["kind"],
             postal_address=compliance_of(self.config).postal_address,
             do_not_contact=live_do_not_contact(self.config),
+            footer="\n".join(compliance_footer_lines(self.config)) if item["kind"] == "sequence" else "",
         )
         if not gate:
             logger.warning(
@@ -975,7 +980,8 @@ class Sender:
         # fetched: replies due ahead of it can't fill the page.
         due = await self.state.get_outbox(
             status="approved", due_before=now, limit=budget * 3,
-            skip_unready_follow_ups=True, kind="sequence" if self.cold_only else None,
+            skip_unready_follow_ups=True,
+            kind="sequence" if self.cold_only or self.first_only else None,
         )
         # Cold emails held (by an unavailable compliance check, the cold
         # cap, a follow-up's spacing) stay approved and could fill the
@@ -983,12 +989,12 @@ class Sender:
         # their own too and never wait behind them. Bounded: one extra
         # query of the same size.
         seen = {item["id"] for item in due}
-        unchecked = [] if self.cold_only else await self.state.get_outbox(
+        unchecked = [] if self.cold_only or self.first_only else await self.state.get_outbox(
             status="approved", due_before=now, limit=budget * 3,
             exclude_kind="sequence",
         )
         extra = [item for item in unchecked if item["id"] not in seen]
-        if self.precleared is not None:
+        if self.precleared is not None and not self.first_only:
             # First emails waiting on Precleared keep their place and could
             # fill the page too, hiding follow-ups to people already cleared,
             # which a stored verdict lets go out. Fetched on their own as well.
@@ -1003,6 +1009,8 @@ class Sender:
                 due + extra,
                 key=lambda i: (i.get("send_at") or "", i.get("created_at") or ""),
             )
+        if self.first_only:
+            due = [i for i in due if i["kind"] == "sequence" and int(i.get("step") or 0) == 1]
         if not due:
             return
 

@@ -321,4 +321,6 @@ async def test_a_campaign_waits_when_replies_could_not_be_read(state, monkeypatc
     calls, stop = [], asyncio.Event()
     main_mod = _instantly_with_a_draft_and_an_open_conversation(monkeypatch, state, calls, stop, False)
     await asyncio.wait_for(main_mod.heartbeat(stop), timeout=30)
-    assert calls == ["replies"]
+    # The campaign doesn't deploy without the replies read, but the cycle isn't
+    # wasted on it: the next job (tests/test_send_blocked_loop.py) runs instead.
+    assert calls == ["replies", "prospect", "analyze"]

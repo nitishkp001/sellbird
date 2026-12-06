@@ -160,7 +160,7 @@ Pick one specific pain point and poke at it. Use a real stat if you have one, bu
 
 **Good example:**
 ```
-Subject: missed calls
+Subject: Missed calls
 
 {{first_name}}, most ops teams your size rebuild the same inventory report by hand every Monday morning. That's half a day a week nobody has.
 
@@ -181,14 +181,14 @@ Don't pitch. Don't summarize your product. Don't list what they're missing. Just
 
 **Good example:**
 ```
-Subject: closing the loop
+Subject: Closing the loop
 
 {{first_name}}, I'll leave it here. If this ever becomes a priority, just reply.
 ```
 
 **Bad example:**
 ```
-Subject: last one from me
+Subject: Last one from me
 
 {{first_name}}, not trying to flood your inbox. Just know that {{company}} is probably losing 5-10+ leads a month to missed calls and an underperforming website.
 
@@ -217,7 +217,7 @@ If the draft doesn't clearly hit one of these, it will be ignored no matter how 
 ## Subject Lines
 
 ### Rules
-- Always lowercase
+- Sentence case: capitalise the first word and proper nouns only, never Title Case
 - 2-5 words max
 - Never include the prospect's name in the subject
 - Never use "quick question" (overused beyond recognition)
@@ -227,11 +227,11 @@ If the draft doesn't clearly hit one of these, it will be ignored no matter how 
 
 ### Good subjects
 - `{{company}} website`
-- `missed calls`
-- `thought about {{company}}`
-- `one thing`
-- `your lead flow`
-- `closing the loop`
+- `Missed calls`
+- `Thought about {{company}}`
+- `One thing`
+- `Your lead flow`
+- `Closing the loop`
 - `{{company}} + [your product area]`
 
 ### Bad subjects

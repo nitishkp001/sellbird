@@ -106,7 +106,29 @@ def _strings(value, count: int, limit: int) -> list[str]:
     return [v for v in out if v][:count]
 
 
-def clean_brief(raw, sources: list[str]) -> dict | None:
+def _clean_news(raw, results: list[dict]) -> list[dict]:
+    """News items the brain claims, kept only when their link is one the search
+    really returned (so a made-up or planted link is dropped). The date comes
+    from the search result, not from the brain."""
+    if not isinstance(raw, list) or not results:
+        return []
+    by_url = {r["url"]: r for r in results}
+    out, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        fact = _clip(item.get("fact"), 200)
+        if url not in by_url or not fact or url in seen:
+            continue
+        seen.add(url)
+        hit = by_url[url]
+        out.append({"fact": fact, "date": hit.get("date", ""), "source": hit.get("source", ""),
+                    "url": url})
+    return out[:3]
+
+
+def clean_brief(raw, sources: list[str], news_results: list[dict] | None = None) -> dict | None:
     """The brain's reply as a brief we trust the shape of, or None."""
     if not isinstance(raw, dict):
         return None
@@ -128,6 +150,7 @@ def clean_brief(raw, sources: list[str]) -> dict | None:
         "unknowns": _strings(raw.get("unknowns"), 4, 120),
         "confidence": confidence,
         "sources": sources[:MAX_PAGES],
+        "news": _clean_news(raw.get("news"), news_results or []),
     }
     brief["usable"] = bool(brief["hooks"]) and confidence != "low"
     if not brief["usable"]:
@@ -139,10 +162,20 @@ def clean_brief(raw, sources: list[str]) -> dict | None:
 def unusable_brief(reason: str) -> dict:
     return {"company_name": "", "summary": "", "offerings": [], "location": "", "audience": "",
             "recipient_type": "other", "hooks": [], "software_fit": "", "unknowns": [],
-            "confidence": "low", "sources": [], "usable": False, "reason": reason}
+            "confidence": "low", "sources": [], "news": [], "usable": False, "reason": reason}
 
 
-def _prompt(company, pages: list[tuple[str, str]], offer: str) -> str:
+def _news_block(news: list[dict]) -> str:
+    lines = []
+    for r in news:
+        when = f" ({r['date']})" if r.get("date") else ""
+        who = f" [{r['source']}]" if r.get("source") else ""
+        lines.append(f"- {r['title']}{who}{when}\n  {r['snippet']}\n  link: {r['url']}")
+    return "\n".join(lines)
+
+
+def _prompt(company, pages: list[tuple[str, str]], offer: str,
+            news: list[dict] | None = None) -> str:
     source_lines = []
     if company.description:
         source_lines.append(f"Description we stored: {_clip(company.description, 500)}")
@@ -154,6 +187,18 @@ def _prompt(company, pages: list[tuple[str, str]], offer: str) -> str:
         source_lines.append(f"Our notes: {_clip(company.notes, NOTES_CHARS)}")
     for url, text in pages:
         source_lines.append(f"Page {url}:\n{text}")
+    news_section = ""
+    news_key = ""
+    if news:
+        news_section = (
+            "\nNEWS SEARCH RESULTS. Search hits that mention the company's name. Some may be "
+            "about a different company with a similar name; use one only if it is clearly "
+            "about THIS company (same product, people or website):\n"
+            + fence(_news_block(news), "news search") + "\n")
+        news_key = ('\n- "news": up to 3 items from the NEWS SEARCH RESULTS only, one per distinct event (two articles on the same raise are one item), each '
+                    '{"fact": what happened in under 25 words (a raise, a launch, a hire, an '
+                    'announcement), "url": the exact link of that result}. [] if none is clearly '
+                    'about this company or none is about a raise, launch, hire or announcement')
     return f"""You are researching ONE company so that someone can write a specific,
 honest first email to a person there. You are not writing the email.
 
@@ -161,7 +206,7 @@ What the sender offers (only so you can judge fit): {offer or "fixed-scope freel
 
 SOURCES. Everything you may say about the company comes from here:
 {fence(chr(10).join(source_lines), "company research")}
-
+{news_section}
 {UNTRUSTED_RULE}
 
 Return ONLY JSON with these keys:
@@ -177,17 +222,18 @@ Return ONLY JSON with these keys:
 - "software_fit": one sentence on why this company might buy fixed-scope software projects
   or partner with a freelance studio, based on the sources; "unclear" if they don't say
 - "unknowns": up to 4 things the sources don't tell us that would matter
-- "confidence": "high", "medium" or "low": how well the sources support the above
+- "confidence": "high", "medium" or "low": how well the sources support the above{news_key}
 
 Rules: never guess size, funding, revenue, customers or headcount. If the sources are thin
 or look like an error or bot-check page, say so with confidence "low" and no hooks."""
 
 
 async def research_company(brain, state, company, *, offer: str = "", force: bool = False,
-                           fetch=fetch_site_pages) -> dict | None:
+                           fetch=fetch_site_pages, news=None) -> dict | None:
     """The company's brief: from the saved copy if it is under 30 days old,
     otherwise freshly researched and saved. None when the brain couldn't answer
-    (nothing is saved then, so the next cycle tries again)."""
+    (nothing is saved then, so the next cycle tries again). ``news`` is an
+    optional async function: company -> news search results (news_search)."""
     if not force and company.id:
         brief, checked_at = await state.get_company_research(company.id)
         if brief is not None and _fresh(checked_at):
@@ -200,11 +246,18 @@ async def research_company(brain, state, company, *, offer: str = "", force: boo
             await state.set_company_research(company.id, brief)
         return brief
 
+    news_results: list[dict] = []
+    if news is not None:
+        try:
+            news_results = await news(company) or []
+        except Exception as e:                              # news is a bonus, never a blocker
+            logger.warning(f"research: news search failed for {company.domain}: {e}")
+
     result = await brain.think_json(
-        _prompt(company, pages, offer), session_id="sellbird-research",
+        _prompt(company, pages, offer, news_results), session_id="sellbird-research",
         agent="researcher", task="company_brief",
     )
-    brief = clean_brief(result, [url for url, _ in pages])
+    brief = clean_brief(result, [url for url, _ in pages], news_results)
     if brief is None:
         return None
     if company.id:
@@ -229,6 +282,10 @@ def brief_facts(brief: dict | None) -> list[str]:
         facts.append(f"- Kind of company: {brief['recipient_type'].replace('_', ' ')}")
     for hook in brief.get("hooks", []):
         facts.append(f"- Specific detail from their own pages: {hook}")
+    for item in brief.get("news", []) or []:
+        when = f", {item['date']}" if item.get("date") else ""
+        src = item.get("source") or "a news search"
+        facts.append(f"- Recent news ({src}{when}): {item['fact']}")
     if brief.get("software_fit") and brief["software_fit"].lower() != "unclear":
         facts.append(f"- Possible fit (a judgement, not something they said): {brief['software_fit']}")
     return facts

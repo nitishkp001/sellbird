@@ -416,6 +416,7 @@ function loadCurrentTab() {
     case 'today': loadLiveStatus(); loadRenameNotice(); loadToday(); loadTrend(); loadFunnel(); loadSetupStatus(); loadRuns(); loadTodayActivity(); break;
     case 'signals': loadSignals(); break;
     case 'discover': loadDiscoverProviders(); break;
+    case 'quickruns': loadQuickRuns(); break;
     case 'companies': if (!companyDrill) loadCompanies(); break;
     case 'prospects': loadProspects(); break;
     case 'campaigns': loadCampaigns(); break;
@@ -2112,12 +2113,18 @@ const COMPANIES_PER_PAGE = 50;
 let _companiesPage = 0;
 // Direct outreach (the automated Writer and Outbox) vs partnership (agencies, written to one to one from Partnerships).
 const LEAD_KINDS = [['all', 'All'], ['direct', 'Direct'], ['partnership', 'Partnership']];
+// Companies only: direct companies that look like delivery partners (sellbird/partner_fit.py).
+const COMPANY_KINDS = LEAD_KINDS.concat([['candidate', 'Partner candidates']]);
 let _companyKind = 'all';
+function isPartnerCandidate(item) {
+  return Boolean(item) && !item.partnership && (item.partner_tier === 'high' || item.partner_tier === 'medium');
+}
 function kindMatches(item, kind) {
+  if (kind === 'candidate') return isPartnerCandidate(item);
   return kind === 'all' || (kind === 'partnership') === Boolean(item && item.partnership);
 }
-function kindButtons(kind, items, handler) {
-  return LEAD_KINDS.map(k =>
+function kindButtons(kind, items, handler, kinds) {
+  return (kinds || LEAD_KINDS).map(k =>
     '<button class="' + (k[0] === kind ? 'on' : '') + '" aria-pressed="' + (k[0] === kind) + '" onclick="' + handler + '(\'' + k[0] + '\')">' +
       k[1] + ' <span class="n">' + items.filter(i => kindMatches(i, k[0])).length + '</span></button>').join('');
 }
@@ -2142,12 +2149,14 @@ function renderCompaniesPage(page) {
   const el = document.getElementById('companies-list');
   // Each row keeps its index in the full list: showCompanyContacts reads _companies[i].
   const data = _companies.map((c, i) => [c, i]).filter(([c]) => kindMatches(c, _companyKind));
+  if (_companyKind === 'candidate') data.sort((a, b) => (b[0].partner_fit || 0) - (a[0].partner_fit || 0));
   const pages = Math.max(1, Math.ceil(data.length / COMPANIES_PER_PAGE));
   _companiesPage = Math.min(Math.max(0, page), pages - 1);
   const start = _companiesPage * COMPANIES_PER_PAGE;
   const kindBar = '<div class="toolbar" style="margin-bottom:10px"><div class="segmented" role="group" aria-label="Lead kind">' +
-    kindButtons(_companyKind, _companies, 'setCompanyKind') + '</div>' +
-    '<span class="muted" style="font-size:12px;margin-left:10px">Direct = cold outreach. Partnership = agencies, written to one to one from the Partnerships tab.</span></div>';
+    kindButtons(_companyKind, _companies, 'setCompanyKind', COMPANY_KINDS) + '</div>' +
+    '<span class="muted" style="font-size:12px;margin-left:10px">Direct = cold outreach. Partnership = agencies, written to one to one from the Partnerships tab. ' +
+    'Partner candidates = direct companies that look like agencies or studios: open one and use Move to Partnerships.</span></div>';
   if (!data.length) {
     el.innerHTML = kindBar + '<div class="table-card">' + emptyState(icon('companies'), 'No companies here',
       'No ' + _companyKind + ' companies yet.') + '</div>';
@@ -2166,6 +2175,7 @@ function renderCompaniesPage(page) {
     html += '<tr class="clickable" onclick="showCompanyContacts(' + i + ')">' +
       '<td><div class="cell-stack"><span class="cell-main">' + escHtml(c.name) +
         (c.partnership ? ' <span class="tag" title="Partnership account: written to one to one from Partnerships">Partnership</span>' : '') +
+        (isPartnerCandidate(c) ? ' <span class="tag" title="' + escHtml('Partner fit ' + c.partner_fit + '/100: ' + (c.partner_reasons || []).join(' · ')) + '">Partner fit: ' + (c.partner_tier === 'high' ? 'high' : 'medium') + '</span>' : '') +
         '</span><span class="cell-sub">' + domain + '</span></div></td>' +
       '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
         (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
@@ -2224,6 +2234,7 @@ function companyInfoCard(company, profile) {
     (c.notes || reg.notes ? row('MeritHQ Dev Fit', '<div style="background:var(--bg-3);border-left:3px solid var(--accent);padding:10px 14px;border-radius:4px;font-size:13px;line-height:1.5;color:var(--text);margin:2px 0;">' + escHtml(c.notes || reg.notes) + '</div>') : '') +
     row('Why selected', escHtml(reg.why_selected || (company.fit_reasons || []).join(' · '))) +
     row('Data signals', escHtml((company.fit_reasons || []).join(' · '))) +
+    (typeof company.partner_fit === 'number' ? row('Partner fit', escHtml(company.partner_fit + '/100, ' + company.partner_tier + ': ' + ((company.partner_reasons || []).join(' · ') || 'no agency signals'))) : '') +
     row('Status', '<b>' + escHtml(reg.status || company.register_status || '') + '</b>' +
       (reg.why_not_contacted || company.register_why ? ' — ' + escHtml(reg.why_not_contacted || company.register_why) : '')) +
     row('People named on site', list(people, 8)) +
