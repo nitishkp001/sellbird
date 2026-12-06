@@ -2412,6 +2412,7 @@ function renderDraft(it) {
       '<div class="agentnote">' + SPARK_SVG + '<div><b>Why ' + escHtml(first) + ':</b> ' +
         (why.text ? escHtml(why.text) : 'no reason was recorded for this one, so check their site before you approve.') +
         (why.role ? ' ' + escHtml(why.role) + '.' : '') + '</div></div>' +
+      renderDeskContext(it.context) + renderDeskReview(it.context) +
       (held ? '<div class="banner wait">' + icon('alert') + '<div><b>Sellbird held this instead of sending it</b>' +
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
@@ -2668,8 +2669,11 @@ function renderCompaniesPage(page) {
       : escHtml(c.domain);
     html += '<tr class="rowlink">' +
       '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' + i +
-        ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
-        '<span class="cell-sub">' + domain + '</span></div></td>' +
+        ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a>' +
+        (c.partnership ? ' <span class="tag" title="Partnership account: written to one to one from Partnerships">Partnership</span>' : '') +
+        (isPartnerCandidate(c) ? ' <span class="tag" title="' + escHtml('Partner fit ' + c.partner_fit + '/100: ' + (c.partner_reasons || []).join(' · ')) +
+          '">Partner ' + escHtml(c.partner_tier) + '</span>' : '') +
+        '</span><span class="cell-sub">' + domain + '</span></div></td>' +
       '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
         (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
       '<td title="' + escHtml(c.register_why || '') + '">' + escHtml(c.register_status || '') + '</td>' +
@@ -2800,6 +2804,7 @@ function fbCampaign(i) {
 // Search and the stage filter live outside the list, so the 15-second refresh
 // re-renders rows without losing what you typed.
 let _contactQuery = '', _contactFilter = 'all', _contactSource = 'all';
+let _contactKind = 'all', _contactSort = 'date_desc', _whyLeadId = null;
 let _pipeline = null;   // /api/pipeline: stage and source names, sequence length
 const STAGE_FALLBACK = {new: 'New', talking: 'Talking', meeting_booked: 'Meeting booked',
                         proposal: 'Proposal', won: 'Won', lost: 'Lost'};
@@ -2943,7 +2948,14 @@ async function loadProspects() {
       '<label class="search">' + icon('discover') +
         '<input class="form-input" id="contact-search" type="search" placeholder="Search name, company, email" ' +
         'aria-label="Search people" oninput="_contactQuery=this.value;renderContacts()"></label>' +
+      '<div class="segmented" id="contact-kinds" role="group" aria-label="Lead kind"></div>' +
       '<div class="chips" id="contact-sources" role="group" aria-label="Filter by source"></div>' +
+      '<label class="muted" style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-size:12px">Sort ' +
+        '<select class="form-input" id="contact-sort" style="padding:2px 8px;font-size:12px;height:28px" ' +
+        'onchange="_contactSort=this.value;renderContacts()">' +
+          '<option value="date_desc">Newest added</option><option value="date_asc">Oldest added</option>' +
+          '<option value="score_desc">Highest score</option><option value="name_asc">Name / company</option>' +
+        '</select></label>' +
       '</div><div id="contact-rows"></div>';
     document.getElementById('contact-search').value = _contactQuery;
   }
@@ -2969,6 +2981,7 @@ function contactMatches(p, f) {
 
 function setContactFilter(f) { _contactFilter = f; renderContacts(); }
 function setContactSource(s) { _contactSource = s; renderContacts(); }
+function setContactKind(k) { _contactKind = k; renderContacts(); }
 
 // Move someone to another stage. It sends nothing; a booking goes through
 // markMeeting, which also stops their follow-ups.
@@ -3030,7 +3043,10 @@ function contactRow(p, i) {
       escHtml(stageNames()[stageOf(p)]) + '</span>' +
     '<span class="tag" title="Where they came from">' + escHtml(sourceName(sourceOf(p))) + '</span>' +
     badge(p.status) +
-    '<div class="row-acts">' + optOut +
+    (p.partnership ? '<span class="tag" title="Partnership account: written to one to one from Partnerships">Partnership</span>' : '') +
+    '<div class="row-acts">' +
+      '<button class="btn btn-secondary btn-sm" onclick="toggleWhyLead(' + jsq(p.id) + ')" title="See why this person is a fit">' +
+        (_whyLeadId === p.id ? 'Hide fit' : 'Why lead?') + '</button>' + optOut +
       (p.status === 'opted_out' ? '' :
         '<select class="form-input stage-move" aria-label="Move ' + name + ' to a stage" onchange="setStage(' + i + ',this.value)">' +
         '<option value="">Move to</option>' + Object.keys(stageNames()).filter(k => k !== stageOf(p)).map(k =>
@@ -3038,6 +3054,7 @@ function contactRow(p, i) {
       '<button class="btn btn-ghost btn-sm" onclick="fbProspect(' + i + ')" ' +
       'title="Tell Sellbird something before it writes to this person">Feedback</button></div>' +
     '</div>' +
+    (_whyLeadId === p.id ? '<div class="row-detail">' + whyLeadPanel(p) + '</div>' : '') +
     (_optOut.id === p.id ? '<div class="row-detail">' + optOutPanel(p) + '</div>' : '');
 }
 
@@ -3048,8 +3065,11 @@ function renderContacts() {
   const filtersEl = document.getElementById('contact-filters');
   if (!rowsEl) return;
   const q = _contactQuery.trim().toLowerCase();
-  const found = p => !q || [p.first_name, p.last_name, p.company, p.email, p.title].join(' ').toLowerCase().includes(q);
+  const matchesQuery = p => !q || [p.first_name, p.last_name, p.company, p.email, p.title].join(' ').toLowerCase().includes(q);
+  const found = p => matchesQuery(p) && kindMatches(p, _contactKind);
   const inSource = p => _contactSource === 'all' || sourceOf(p) === _contactSource;
+  const kindsEl = document.getElementById('contact-kinds');
+  if (kindsEl) kindsEl.innerHTML = kindButtons(_contactKind, _prospects.filter(matchesQuery), 'setContactKind');
   const stages = [['all', 'Everyone']].concat(Object.keys(stageNames()).map(k => [k, stageNames()[k]]));
   filtersEl.innerHTML = stages.map(f =>
     '<button type="button" class="stage' + (f[0] === _contactFilter ? ' on' : '') + '" aria-pressed="' + (f[0] === _contactFilter) +
@@ -3064,6 +3084,13 @@ function renderContacts() {
       _prospects.filter(p => (s[0] === 'all' || sourceOf(p) === s[0]) && found(p)).length + '</b></button>').join('');
 
   const rows = _prospects.map((p, i) => [p, i]).filter(([p]) => contactMatches(p, _contactFilter) && found(p) && inSource(p));
+  rows.sort(([a], [b]) => {
+    if (_contactSort === 'date_desc') return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    if (_contactSort === 'date_asc') return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    if (_contactSort === 'score_desc') return (b.score || 0) - (a.score || 0);
+    if (_contactSort === 'name_asc') return (a.first_name || a.company || '').toLowerCase().localeCompare((b.first_name || b.company || '').toLowerCase());
+    return 0;
+  });
   if (!rows.length) {
     rowsEl.innerHTML = '<div class="w">' + emptyState(icon('discover'), 'No matches',
       'Nothing matches that search and filter.') + '</div>';
