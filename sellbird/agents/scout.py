@@ -57,6 +57,18 @@ logger = logging.getLogger("sellbird.scout")
 
 # Max queries per cycle to avoid rate limits
 MAX_QUERIES_PER_CYCLE = 3
+# Wordings tried for every industry, so a later search for the same industry
+# reaches different companies. {term} is an industry or keyword variant.
+COMPANY_QUERY_TEMPLATES = (
+    "{term} company",
+    '{term} company "meet the team"',
+    '{term} "about us" founder',
+    "small {term} companies",
+    '{term} company "case studies"',
+)
+# Where each rotation stopped, kept across cycles and restarts.
+COMPANY_QUERY_CURSOR = "scout_company_query_cursor"
+DIRECTORY_QUERY_CURSOR = "scout_directory_query_cursor"
 # Delay between search requests (seconds)
 SEARCH_DELAY = (2, 5)
 
@@ -1011,10 +1023,8 @@ class Scout:
         """Find ICP-matching companies via web search."""
         companies = []
 
-        for query in self._build_company_search_queries():
-            if self._queries_this_cycle >= MAX_QUERIES_PER_CYCLE:
-                break
-
+        async for query in self._rotate(COMPANY_QUERY_CURSOR,
+                                        self._build_company_search_queries()):
             results = await self._web_search(query)
 
             for url, snippet in results:
@@ -1053,17 +1063,14 @@ class Scout:
             return []
 
         directory_queries = []
-        for industry in industries[:2]:
+        for industry in industries:
             directory_queries.extend([
                 f'site:g2.com/categories "{industry}"',
                 f'site:clutch.co "{industry}" companies',
                 f'"{industry}" company directory list',
             ])
 
-        for query in directory_queries:
-            if self._queries_this_cycle >= MAX_QUERIES_PER_CYCLE:
-                break
-
+        async for query in self._rotate(DIRECTORY_QUERY_CURSOR, directory_queries):
             results = await self._web_search(query)
 
             for url, snippet in results:
@@ -1175,38 +1182,50 @@ class Scout:
         seen = set()
         return [d for d in domains if not (d in seen or seen.add(d))][:5]
 
+    async def _rotate(self, cursor_key: str, queries: list[str]):
+        """Yield ``queries`` from where the last cycle stopped, while this
+        cycle has search budget left. The place is saved before each search,
+        so an early return or a failed search never repeats it next time."""
+        if not queries:
+            return
+        try:
+            start = int(await self.state.get_setting(cursor_key, "0"))
+        except (TypeError, ValueError):
+            start = 0
+        for offset in range(len(queries)):
+            if self._queries_this_cycle >= MAX_QUERIES_PER_CYCLE:
+                return
+            index = (start + offset) % len(queries)
+            await self.state.set_setting(cursor_key, str(index + 1))
+            yield queries[index]
+
     def _build_company_search_queries(self) -> list[str]:
-        """Build search queries to find ICP-matching companies."""
-        queries = []
-        industries = self.config.icp.industries or [""]
+        """Every search for ICP-matching companies, in rotation order.
+
+        Each wording runs across all industries (and their keyword variants)
+        and places before the next one, so consecutive searches differ.
+        ``company_size`` is left out: sites don't state it, and searching for
+        the phrase returns the same few pages.
+        """
+        variants = getattr(self.config.icp, "keyword_variants", None) or {}
+        terms = []
+        for industry in self.config.icp.industries or []:
+            terms.append(industry)
+            terms.extend(variants.get(industry) or [])
         geos = self.config.icp.geography or [""]
-        size = self.config.icp.company_size or ""
 
-        for industry in industries[:2]:
-            geo = geos[0] if geos else ""
-
-            parts = []
-            if industry:
-                parts.append(f'"{industry}"')
-            if geo:
-                parts.append(f'"{geo}"')
-            if size:
-                parts.append(f'"{size}"')
-            parts.append("company")
-            queries.append(" ".join(parts))
-
-            if geo and industry:
-                queries.append(f'top "{industry}" companies {geo}')
-
-        # Drop empties / dupes, cap to budget.
-        seen = set()
-        out = []
-        for q in queries:
-            q = q.strip()
-            if q and q != "company" and q not in seen:
-                seen.add(q)
-                out.append(q)
-        return out[:3]
+        out, seen = [], set()
+        for template in COMPANY_QUERY_TEMPLATES:
+            for geo in geos:
+                for term in terms:
+                    if not str(term).strip():
+                        continue
+                    q = template.format(term=str(term).strip())
+                    q = f"{q} {geo}".strip()
+                    if q not in seen:
+                        seen.add(q)
+                        out.append(q)
+        return out
 
     async def _resolve_email(
         self, first_name: str, last_name: str, domain: str
